@@ -1,0 +1,181 @@
+AWSTemplateFormatVersion: 2010-09-09
+Description: CloudFormation Template for Highly Available Web App utilizing ALB, TG, and ASG
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC to deploy the web app into
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Public subnets in at least two AZs (used by both the ALB and the ASG)
+  MyIpCidr:
+    Type: String
+    Default: 99.106.36.50/32
+    Description: Your IP in CIDR notation for SSH access
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues:
+      - t2.micro
+      - t3.micro
+  KeyName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Description: EC2 key pair for SSH access
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Resources:
+  ElasticLoadBalancingV2ListenerListenerappSAAWebApp:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref ElasticLoadBalancingV2TargetGroupTargetgroupSAAWebApp
+      LoadBalancerArn: !Ref ElasticLoadBalancingV2LoadBalancerLoadbalancerappSAAWebApp
+      Port: 80
+      Protocol: HTTP
+
+  ElasticLoadBalancingV2LoadBalancerLoadbalancerappSAAWebApp:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      IpAddressType: ipv4
+      Name: SAA-Web-App-ALB
+      Scheme: internet-facing
+      SecurityGroups:
+        - !Ref SAAWebAppALBSecurityGroup
+      Subnets: !Ref SubnetIds
+      Tags:
+        - Key: Project
+          Value: SAA-Web-App
+      Type: application
+
+  ElasticLoadBalancingV2TargetGroupTargetgroupSAAWebApp:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: SAA-Web-App-TG
+      VpcId: !Ref VpcId
+      Port: 80
+      Protocol: HTTP
+      TargetType: instance
+      HealthCheckEnabled: true
+      HealthCheckPath: /
+      HealthCheckProtocol: HTTP
+      HealthCheckIntervalSeconds: 30
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Tags:
+        - Key: Project
+          Value: SAA-Web-App
+
+  SAAWebAppALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: SG for the SAA Web App ALB
+      GroupName: SAA Web App ALB SG
+      SecurityGroupEgress:
+        - CidrIp: 0.0.0.0/0
+          Description: Allow All Traffic to leave the ALB
+          IpProtocol: -1
+      SecurityGroupIngress:
+        - CidrIp: 0.0.0.0/0
+          Description: Allow HTTP traffic from Anywhere into the SAA Web App ALB
+          FromPort: 80
+          IpProtocol: tcp
+          ToPort: 80
+      Tags:
+        - Key: Project
+          Value: SAA-Web-App
+      VpcId: !Ref VpcId
+
+  SAAWebAppInstanceSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: SG for SAA Web App EC2 Instances
+      GroupName: SAA Web App SG
+      SecurityGroupEgress:
+        - CidrIp: 0.0.0.0/0
+          Description: Allow All Traffic to leave Web App Instance
+          IpProtocol: -1
+      SecurityGroupIngress:
+        - Description: Allow HTTP traffic from the ALB into the SAA Web App Instance
+          FromPort: 80
+          IpProtocol: tcp
+          SourceSecurityGroupId: !Ref SAAWebAppALBSecurityGroup
+          ToPort: 80
+        - CidrIp: !Ref MyIpCidr
+          Description: Allow SSH traffic from My IP into the SAA Web App Instance
+          FromPort: 22
+          IpProtocol: tcp
+          ToPort: 22
+      Tags:
+        - Key: Project
+          Value: SAA-Web-App
+      VpcId: !Ref VpcId
+
+  SAAWebAppLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: SAA-Web-App-Launch-Template
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref InstanceType
+        KeyName: !Ref KeyName
+        SecurityGroupIds:
+          - !Ref SAAWebAppInstanceSecurityGroup
+        MetadataOptions:
+          HttpTokens: required
+        UserData:
+          Fn::Base64: |
+            #!/bin/bash
+            dnf install -y httpd
+            TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
+            AZ=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/placement/availability-zone)
+            ID=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
+            echo "<h1>SAA Web App</h1><p>Instance: $ID</p><p>AZ: $AZ</p>" > /var/www/html/index.html
+            systemctl enable --now httpd
+      TagSpecifications:
+        - ResourceType: launch-template
+          Tags:
+            - Key: Project
+              Value: SAA-Web-App
+
+  AutoScalingAutoScalingGroupSAAWebAppASG:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      AutoScalingGroupName: SAA Web App ASG
+      AvailabilityZoneDistribution:
+        CapacityDistributionStrategy: balanced-best-effort
+      DesiredCapacity: 2
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 300
+      LaunchTemplate:
+        LaunchTemplateId: !Ref SAAWebAppLaunchTemplate
+        Version: !GetAtt SAAWebAppLaunchTemplate.LatestVersionNumber
+      MaxSize: 4
+      MinSize: 1
+      Tags:
+        - Key: Project
+          Value: SAA-Web-App
+          PropagateAtLaunch: true
+        - Key: Name
+          Value: SAA-Web-App-Instance
+          PropagateAtLaunch: true
+      TargetGroupARNs:
+        - !Ref ElasticLoadBalancingV2TargetGroupTargetgroupSAAWebApp
+      VPCZoneIdentifier: !Ref SubnetIds
+
+  SAAWebAppCPUScalingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref AutoScalingAutoScalingGroupSAAWebAppASG
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        TargetValue: 50
+
+Outputs:
+  ALBDNSName:
+    Description: Browse to this URL to reach the web app
+    Value: !Sub http://${ElasticLoadBalancingV2LoadBalancerLoadbalancerappSAAWebApp.DNSName}
