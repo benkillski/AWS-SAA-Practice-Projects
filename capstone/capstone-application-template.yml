@@ -1,4 +1,5 @@
 AWSTemplateFormatVersion: 2010-09-09
+Transform: AWS::LanguageExtensions
 Description: CloudFormation Template for Highly Available Web App utilizing ALB, TG, and ASG
 
 Parameters:
@@ -7,7 +8,7 @@ Parameters:
     Description: VPC to deploy the web app into
   SubnetIds:
     Type: List<AWS::EC2::Subnet::Id>
-    Description: Public subnets in at least two AZs (used by both the ALB and the ASG)
+    Description: Public subnets in at least two AZs (used by both the ALB and the ASG).
   MyIpCidr:
     Type: String
     Default: 99.106.36.50/32
@@ -26,6 +27,55 @@ Parameters:
     Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
 
 Resources:
+  EFSFileSystemSAAWebApp:
+    Type: AWS::EFS::FileSystem
+    Properties:
+      BackupPolicy: 
+        Status: ENABLED
+      Encrypted: true
+      FileSystemProtection:
+        ReplicationOverwriteProtection: ENABLED
+      FileSystemTags: 
+        - Key: Project
+          Value: SAA-Web-App
+      LifecyclePolicies: 
+        - TransitionToIA: "AFTER_30_DAYS"
+        - TransitionToArchive: "AFTER_90_DAYS"
+      PerformanceMode: generalPurpose
+      ThroughputMode: elastic
+      
+  EFSMountTargetsSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: SG for SAA Web App EFS Mount Targets
+      GroupName: SAA Web App EFS Mount Targets SG
+      SecurityGroupEgress:
+        - CidrIp: 0.0.0.0/0
+          Description: Allow All Traffic to leave Web App Instance
+          IpProtocol: -1
+      SecurityGroupIngress:
+        - Description: Allow NFS traffic from SAA Web App Instances through the EFS Mount Target
+          FromPort: 2049
+          IpProtocol: tcp
+          SourceSecurityGroupId: !Ref SAAWebAppInstanceSecurityGroup
+          ToPort: 2049
+      Tags:
+        - Key: Project
+          Value: SAA-Web-App
+      VpcId: !Ref VpcId
+
+  'Fn::ForEach::AZSubnetIds':
+    - AZSubnetId
+    - !Ref SubnetIds
+    - 'EFSMountTargetSAAWebApp&{AZSubnetId}':
+        Type: AWS::EFS::MountTarget
+        Properties:
+          FileSystemId: !Ref EFSFileSystemSAAWebApp
+          IpAddressType: IPV4_ONLY
+          SecurityGroups: 
+            - !Ref EFSMountTargetsSecurityGroup
+          SubnetId: !Ref AZSubnetId
+      
   ElasticLoadBalancingV2ListenerListenerappSAAWebApp:
     Type: AWS::ElasticLoadBalancingV2::Listener
     Properties:
@@ -126,14 +176,19 @@ Resources:
         MetadataOptions:
           HttpTokens: required
         UserData:
-          Fn::Base64: |
+          Fn::Base64: !Sub |
             #!/bin/bash
             dnf install -y httpd
             TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
             AZ=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/placement/availability-zone)
             ID=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
-            echo "<h1>SAA Web App</h1><p>Instance: $ID</p><p>AZ: $AZ</p>" > /var/www/html/index.html
+            EFS=$(findmnt /mnt/efs)
+            echo "<h1>SAA Web App</h1><p>Instance: $ID</p><p>AZ: $AZ</p><p>EFS Mount: $EFS</p>" > /var/www/html/index.html
             systemctl enable --now httpd
+
+            dnf install -y amazon-efs-utils
+            mkdir -p /mnt/efs
+            mount -t efs -o tls ${EFSFileSystemSAAWebApp}:/ /mnt/efs
       TagSpecifications:
         - ResourceType: launch-template
           Tags:
@@ -153,7 +208,7 @@ Resources:
         LaunchTemplateId: !Ref SAAWebAppLaunchTemplate
         Version: !GetAtt SAAWebAppLaunchTemplate.LatestVersionNumber
       MaxSize: 4
-      MinSize: 1
+      MinSize: 2
       Tags:
         - Key: Project
           Value: SAA-Web-App
