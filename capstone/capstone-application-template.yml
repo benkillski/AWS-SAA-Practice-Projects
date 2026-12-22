@@ -9,10 +9,6 @@ Parameters:
   SubnetIds:
     Type: List<AWS::EC2::Subnet::Id>
     Description: Public subnets in at least two AZs (used by both the ALB and the ASG).
-  MyIpCidr:
-    Type: String
-    Default: 99.106.36.50/32
-    Description: Your IP in CIDR notation for SSH access
   InstanceType:
     Type: String
     Default: t3.micro
