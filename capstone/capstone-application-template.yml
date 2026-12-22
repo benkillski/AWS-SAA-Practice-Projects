@@ -153,21 +153,59 @@ Resources:
           IpProtocol: tcp
           SourceSecurityGroupId: !Ref SAAWebAppALBSecurityGroup
           ToPort: 80
-        - CidrIp: !Ref MyIpCidr
-          Description: Allow SSH traffic from My IP into the SAA Web App Instance
-          FromPort: 22
-          IpProtocol: tcp
-          ToPort: 22
       Tags:
         - Key: Project
           Value: SAA-Web-App
       VpcId: !Ref VpcId
+
+  SAAWebAppInstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument: 
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - ec2.amazonaws.com
+            Action:
+              - 'sts:AssumeRole'
+      Description: EC2 Instance Role for SAA Web App
+      ManagedPolicyArns: 
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+        - arn:aws:iam::aws:policy/CloudWatchAgentServerPolicy
+      Policies:
+        - PolicyName: SAAWebAppSSMPolicy
+          PolicyDocument: 
+            Version: "2012-10-17"
+            Statement: 
+              - Sid: SSMMessagesAccess
+                Effect: Allow
+                Action:
+                  - 'ssmmessages:CreateControlChannel'
+                  - 'ssmmessages:CreateDataChannel'
+                  - 'ssmmessages:OpenControlChannel'
+                  - 'ssmmessages:OpenDataChannel'
+                Resource: "*"
+      RoleName: SAAWebAppInstanceRole
+      Tags: 
+        - Key: Project
+          Value: SAA-Web-App
+      
+  SAAWebAppIAMProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: SAAWebAppInstanceProfile
+      Roles: 
+        - Ref: SAAWebAppInstanceRole
 
   SAAWebAppLaunchTemplate:
     Type: AWS::EC2::LaunchTemplate
     Properties:
       LaunchTemplateName: SAA-Web-App-Launch-Template
       LaunchTemplateData:
+        IamInstanceProfile: 
+          Name: !Ref SAAWebAppIAMProfile
         ImageId: !Ref LatestAmiId
         InstanceType: !Ref InstanceType
         KeyName: !Ref KeyName
@@ -189,6 +227,9 @@ Resources:
             dnf install -y amazon-efs-utils
             mkdir -p /mnt/efs
             mount -t efs -o tls ${EFSFileSystemSAAWebApp}:/ /mnt/efs
+            
+            dnf install -y https://s3.amazonaws.com/ec2-downloads-windows/SSMAgent/latest/linux_amd64/amazon-ssm-agent.rpm
+            systemctl enable --now amazon-ssm-agent
       TagSpecifications:
         - ResourceType: launch-template
           Tags:
